@@ -1,0 +1,11 @@
+{
+  "version": "4.4.0",
+  "files": {
+    "analytics.py": "8a0180d16b36aa5660b6f9bbbaa96e396c035e5547702e3e5f889b87c775ca12",
+    "compare.py": "cebc77361d1397b7d9e33c79d4dfadb59c4f99df916060548d0f21d5099bb7a3",
+    "storage.py": "3217eaccb1ea1c65ab3ca5334273e62b3d840231c386c91ff93ac5df201f2d06",
+    "twitch.py": "c4bd05fd92aa2c1ac94315a3d6d5cd7f7a62e2b2e63dbcb2de5076a52ad5cab1",
+    "placement.py": "21a8558595d4b369127298d43c1292b54399594c758de72ce9e483d942cd8c59",
+    "updater.py": "bbf60d38527d7bd67e50bb6dce8712ea87500835e2665e02ceea4eb8832f274c"
+  }
+}

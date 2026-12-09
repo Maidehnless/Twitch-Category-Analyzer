@@ -1,7 +1,7 @@
 import tkinter as tk
 from tkinter import ttk,messagebox,filedialog
 import datetime as dt, queue, threading, json, csv, time, colorsys, statistics, webbrowser
-import storage as store, twitch
+import storage as store, twitch, placement, updater
 
 BG='#101219'; PANEL='#1b1e29'; INPUT='#282e3d'; WHITE='#eef1fb'; GREY='#b6bed1'; GREEN='#75e4ca'
 from analytics import *
@@ -15,7 +15,7 @@ def link(name):
     slug=re.sub('-+','-',re.sub(r'[^a-z0-9_-]','',unicodedata.normalize('NFKD',name.lower().replace(' ','-')))).strip('-')
     webbrowser.open('https://www.twitch.tv/directory/category/'+slug if slug else 'https://www.twitch.tv/search?term='+urllib.parse.quote(name))
 def light(ok):
-    connect.configure(bg=GREEN if ok else '#ff858a',fg=BG,text='Connections  •  '+('Online' if ok else 'Offline'))
+    connect.configure(bg=GREEN if ok else '#ff858a',fg=BG,text='Settings',activebackground='#a1f3de' if ok else '#ffabb0')
 def verify():
     global generation
     generation+=1;version=generation
@@ -41,14 +41,16 @@ def popup(title,size):
     w=tk.Toplevel(root,bg=BG);w.withdraw();w.title(title);w.transient(root)
     width,height=map(int,size.split('x'))
     scale=max(1,root.winfo_fpixels('1i')/96)
-    width=min(round(width*scale),root.winfo_screenwidth()-36)
-    height=min(round(height*scale),root.winfo_screenheight()-90)
-    x=max(0,min(root.winfo_screenwidth()-width-14,root.winfo_rootx()+(root.winfo_width()-width)//2))
-    y=max(32,min(root.winfo_screenheight()-height-64,root.winfo_rooty()+(root.winfo_height()-height)//2))
-    w.geometry(f'{width}x{height}+{x}+{y}');w.resizable(False,False)
+    box=placement.popup_box(root,round(width*scale),round(height*scale))
+    w.geometry(f'{box[2]}x{box[3]}+{box[0]}+{box[1]}')
+    w.resizable(False,False)
     w.bind('<Escape>',lambda e:w.destroy())
     def present():
-        w.deiconify();w.grab_set()
+        w.deiconify();w.update_idletasks()
+        if store.os.name=='nt':
+            actual=placement.rect(w)
+            placement.place(w,placement.popup_box(root,actual[2],actual[3]))
+        w.grab_set()
     w.after_idle(present)
     return w
 def scroll(p):
@@ -112,14 +114,17 @@ def recent():
 def connection():
     global login,generation
     generation+=1
-    w=popup('Twitch connection','590x370')
+    w=popup('Settings','590x400')
+    version_link=label(w,'',GREEN,10,True,textvariable=update_text,cursor='hand2')
+    version_link.pack(side='bottom',pady=15)
+    version_link.bind('<Button-1>',lambda e:webbrowser.open(updater.URL))
     client,secret=login
     inputs=[]
     for title,value,mask in [('Client ID',client,''),('Client secret',secret,'•')]:
         label(w,title).pack(anchor='w',padx=20,pady=(12,4))
         e=tk.Entry(w,bg=INPUT,fg=WHITE,insertbackground=WHITE,show=mask);e.insert(0,value);e.pack(fill='x',padx=20,ipady=6);inputs.append(e)
     remember=tk.BooleanVar(value=store.vault.exists())
-    check(w,'Remember on this Windows account',remember).pack(anchor='w',padx=18,pady=10)
+    check(w,'Encrypt and save credentials',remember).pack(anchor='w',padx=18,pady=10)
     label(w,'Uncheck and apply to keep credentials for this session only.',GREY).pack()
     def apply(forget=False):
         global login
@@ -379,10 +384,45 @@ class Chart:
                 break
             x-=c
 
+CARD_COLOURS=[(44,75,91),(62,56,100),(36,79,78),(78,54,83),(45,62,100),(81,64,54)]
+def shade_card(card):
+    f=card.frame
+    if not f.winfo_exists() or not f.winfo_ismapped():return
+    h=max(1,f.winfo_height())
+    start=CARD_COLOURS[card.index%len(CARD_COLOURS)]
+    def tint(y):
+        fraction=min(1,max(0,y/h))**.85
+        return '#%02x%02x%02x'%tuple(round(a+(b-a)*fraction) for a,b in zip(start,(24,27,38)))
+    backdrop=card.backdrop
+    w=f.winfo_width()
+    for i,band in enumerate(card.stripes):
+        backdrop.coords(band,0,h*i/64,w,h*(i+1)/64+1)
+        backdrop.itemconfigure(band,fill=tint(h*i/64))
+    def visit(parent):
+        for widget in parent.winfo_children():
+            if widget is backdrop or isinstance(widget,tk.Button):continue
+            if isinstance(widget,(tk.Label,tk.Frame,tk.Canvas)):
+                y=widget.winfo_rooty()-f.winfo_rooty()+widget.winfo_height()/2
+                widget.configure(bg=tint(y))
+                visit(widget)
+    visit(f)
+def schedule_shade(card):
+    if card.repaint:card.frame.after_cancel(card.repaint)
+    def paint():
+        card.repaint=None
+        shade_card(card)
+    card.repaint=card.frame.after_idle(paint)
+
 class CategoryCard:
     def __init__(self,name):
         self.name=name;self.position=None
         self.frame=f=frame(cards,PANEL,padx=13,pady=10)
+        self.repaint=None
+        self.backdrop=tk.Canvas(f,bg=PANEL,highlightthickness=0,borderwidth=0)
+        self.backdrop.place(x=0,y=0,relwidth=1,relheight=1,bordermode='outside')
+        self.stripes=[self.backdrop.create_rectangle(0,0,0,0,outline='') for _ in range(64)]
+        f.bind('<Configure>',lambda e:schedule_shade(self))
+        f.bind('<Map>',lambda e:schedule_shade(self))
         title=label(f,name+' ↗',WHITE,13,True,wraplength=290,justify='left',cursor='hand2')
         title.pack(anchor='w');title.bind('<Button-1>',lambda e:link(name))
         tabs=frame(f);tabs.pack(fill='x',pady=5)
@@ -462,6 +502,7 @@ def draw(*_):
     cols=max(1,min(4,canvas.winfo_width()//340))
     for i in range(4):cards.columnconfigure(i,weight=int(i<cols),uniform='card' if i<cols else '')
     for i,card in enumerate(ordered):
+        if getattr(card,'index',None)!=i:schedule_shade(card)
         card.index=i
         pos=divmod(i,cols)
         if card.position!=pos:
@@ -495,7 +536,7 @@ def run():
     job(lambda:twitch.scan(args,progress=progress),done)
 def save_csv():
     if pending:draw()
-    path=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV','*.csv')],initialfile='TwitchCompare.csv')
+    path=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV','*.csv')],initialfile='Twitch-Category-Analyzer.csv')
     if not path:return
     try:
         with open(path,'w',encoding='utf-8-sig',newline='') as f:
@@ -506,27 +547,7 @@ def save_csv():
                     w.writerow(["'"+x if isinstance(x,str) and x.startswith(('=','+','-','@',' ','\t','\r','\n')) else x for x in fields])
         status.set('CSV saved for the displayed selections.')
     except OSError:messagebox.showerror('Export','Cannot write CSV. Check the destination.')
-def window_state():
-    if root.state()=='normal':root.last_position=root.geometry()
-    return dict(position=getattr(root,'last_position',''),maximized=root.state()=='zoomed')
-def restore_window(state):
-    geo=state.get('position','')
-    match=re.fullmatch(r'(\d+)x(\d+)([+-]\d+)([+-]\d+)',geo)
-    if match:
-        width,height,x,y=map(int,match.groups())
-        sw,sh=root.winfo_screenwidth(),root.winfo_screenheight()
-        valid=0<=x<sw-100 and 0<=y<sh-80
-        if store.os.name=='nt':
-            import ctypes
-            rect=ctypes.wintypes.RECT(x,y,x+100,y+50)
-            valid=bool(ctypes.windll.user32.MonitorFromRect(ctypes.byref(rect),0))
-        if valid:root.geometry(geo)
-        else:root.geometry(f'{min(width,sw-40)}x{min(height,sh-80)}+10+10')
-    root.last_position=root.geometry() if not match else geo
-    def track(event):
-        if event.widget==root and root.state()=='normal':root.last_position=root.geometry()
-    root.bind('<Configure>',track,add='+')
-    if state.get('maximized') and store.os.name=='nt':root.state('zoomed')
+def window_state():return placement.save(root)
 
 TOPICS=[
 ('Reading a scan','Each scan collects public live broadcasts across all languages. Channels are counted once per category. Twitch can miss streams as pages change. Scan times use Perth time (AWST). The scanned count is before filters. Viewer counts are concurrent viewers. They cannot identify organic visits.'),
@@ -546,7 +567,7 @@ TOPICS=[
 ('Zero-viewer sorting','Lowest zero-viewer share sorts by channels currently at zero ÷ eligible channels in General. This snapshot cannot tell how long a stream has had zero viewers.'),
 ('Export & preferences','CSV exports the active card views using the selected language, with UTC timestamps. Activity Influx is a separate all-language calculation. Recent searches restores up to 10 configurations. Window position, size and settings are saved on exit. Remembered credentials are encrypted for your Windows account.')]
 def help_window():
-    w=popup('Twitch Compare • Help','980x690')
+    w=popup('Twitch Category Analyzer • Help','980x690')
     topbar=frame(w,padx=16,pady=14);topbar.pack(fill='x')
     left(label(topbar,'Metric guide',GREEN,15,True))
     query=tk.StringVar()
@@ -594,7 +615,7 @@ def help_window():
 def close():persist();root.after_cancel(root.timer);root.destroy()
 
 if __name__=='__main__':
-    root=tk.Tk();root.title('Twitch Compare  •  Desktop 4.3.1');root.configure(bg=BG,padx=16,pady=12)
+    root=tk.Tk();root.title('Twitch Category Analyzer  •  '+updater.VERSION);root.configure(bg=BG,padx=16,pady=12)
     root.geometry(f'{min(1240,root.winfo_screenwidth()-60)}x{min(980,root.winfo_screenheight()-90)}')
     root.minsize(min(1040,root.winfo_screenwidth()-36),600);root.option_add('*Font',('Segoe UI',10))
     events=queue.Queue();data=[];visible=[];source='Results';cols=0
@@ -603,16 +624,21 @@ if __name__=='__main__':
     except Exception:login=('','');status.set('Could not unlock saved credentials. Enter them again in Connection.')
     try:prefs=json.loads(store.settings.read_text(encoding='utf8'))
     except (OSError,ValueError):prefs={}
-    restore_window(prefs.get('window',{}))
+    update_text=tk.StringVar(value='Checking for updates…  '+updater.VERSION)
     history=prefs.get('history',[])
     for item in history:
         item['language']=saved_language(item.get('language'))
         if item.get('sort') not in SORT:item['sort']=SORT[0]
     heading=frame(root);heading.pack(fill='x',pady=(0,10))
-    left(label(heading,'Twitch Compare',GREEN,18,True))
-    export=button(heading,'Export CSV',save_csv);export.pack(side='right',padx=(8,0))
-    connect=button(heading,'Connection',connection);connect.pack(side='right')
-    button(heading,'Recent searches',recent).pack(side='right')
+    left(label(heading,'Twitch Category Analyzer',GREEN,18,True))
+    def header_button(text,callback):
+        b=button(heading,text,callback)
+        b.configure(width=15,font=('Segoe UI',10,'bold'),padx=5,pady=8,borderwidth=0,highlightthickness=0,activeforeground=BG)
+        b.pack(side='right',padx=(7,0))
+        return b
+    export=header_button('Export CSV',save_csv)
+    connect=header_button('Settings',connection)
+    header_button('Recent searches',recent)
     panel=frame(root,PANEL,padx=6,pady=6);panel.pack(fill='x')
     browse_btn=left(button(panel,'＋ Browse',browse))
     scan_btn=button(panel,'Scan Twitch',run,True);scan_btn.pack(side='right',padx=6)
@@ -646,5 +672,9 @@ if __name__=='__main__':
     empty=label(cards,'Choose categories and scan Twitch.',GREY,12)
     canvas.bind('<Configure>',lambda e:draw() if cols!=max(1,min(4,e.width//340)) else None,add='+')
     restore(prefs.get('last',{}));minutes.trace_add('write',schedule);top.trace_add('write',schedule)
+    placement.restore(root,prefs.get('window',{}))
     verify()
+    def check_updates():
+        events.put((update_text.set,updater.status()))
+    threading.Thread(target=check_updates,daemon=False).start()
     root.protocol('WM_DELETE_WINDOW',close);pump();root.mainloop()

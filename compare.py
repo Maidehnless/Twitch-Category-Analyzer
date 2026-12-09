@@ -90,11 +90,11 @@ def params():
     unique={x.strip().casefold():x.strip() for x in names.get('1.0','end').splitlines() if x.strip()}
     return dict(names=list(unique.values()),language=language.get(),top=top.get() or '0',minutes=minutes.get() or '0',sort=order.get())
 def persist():
-    try:store.write(store.settings,json.dumps(dict(last=params(),history=history)).encode())
+    try:store.write(store.settings,json.dumps(dict(last=params(),history=history,window=window_state())).encode())
     except OSError:messagebox.showerror('Preferences','Could not save search settings.')
 def restore(p):
     names.delete('1.0','end');names.insert('1.0','\n'.join(p.get('names',[])))
-    language.set(p.get('language',LANG[0]))
+    language.set(saved_language(p.get('language')))
     minutes.set(p.get('minutes','0') if p.get('enabled',True) else '0')
     top.set(p.get('top','0'));order.set(p['sort'] if p.get('sort') in SORT else SORT[0])
     draw()
@@ -148,9 +148,20 @@ def connection():
     left(button(foot,'Forget credentials',lambda:apply(True)));left(button(foot,'Cancel',w.destroy))
     apply_button=left(button(foot,'Test & apply',apply,True))
 def auth():return dict(client=login[0],secret=login[1])
+def browse_items(selected,toplist,matches,term):
+    if not term.strip():
+        return (sorted(selected.values(),key=str.casefold)+[n for n in toplist if n.casefold() not in selected])[:20]
+    def clean(t):
+        return ' '.join(re.findall(r'[^\W_]+',''.join(c for c in unicodedata.normalize('NFKD',t.casefold()) if not unicodedata.combining(c))))
+    needle=clean(term)
+    if not needle:return []
+    def rank(n):
+        title=clean(n)
+        return (title!=needle,not title.startswith(needle),len(title),title)
+    return sorted([n for n in matches if ' '+needle in ' '+clean(n)],key=rank)
 def browse():
     if not all(login):connection();return
-    w=popup('Browse Twitch categories','620x640')
+    w=popup('Browse Twitch categories','650x650')
     selected={x.casefold():x for x in params()['names']}
     q=tk.StringVar();info=tk.StringVar();count=tk.StringVar()
     label(w,'Search categories',GREEN,12,True).pack(anchor='w',padx=16,pady=8)
@@ -163,12 +174,26 @@ def browse():
     button(foot,'Close',w.destroy).pack(side='right',padx=6)
     left(label(foot,'',textvariable=count))
     body,cv=scroll(w)
+    w.toplist=None;w.matches={};w.cursor=None;w.version=0;w.timer=None
     def toggle(n,v):
         if v.get() and len(selected)>=20:v.set(False);info.set('Maximum 20 categories.');return
         if v.get():selected[n.casefold()]=n
         else:selected.pop(n.casefold(),None)
         count.set(f'{len(selected)} / 20 selected')
-    count.set(f'{len(selected)} / 20 selected')
+        if not q.get().strip():render();cv.yview_moveto(0)
+    def reset():
+        selected.clear();render();cv.yview_moveto(0)
+    left(button(foot,'Deselect all',reset))
+    def render():
+        clear(body);term=q.get().strip()
+        count.set(f'{len(selected)} / 20 selected')
+        items=browse_items(selected,w.toplist or [],w.matches.values(),term)
+        info.set(('Matching titles' if items else 'No close matches') if term else 'Selected A–Z, then most watched worldwide')
+        for i,n in enumerate(items,1):
+            v=tk.BooleanVar(value=n.casefold() in selected)
+            check(body,n if term else f'{i:02}    {n}',v,lambda a=n,b=v:toggle(a,b)).pack(fill='x',padx=12,pady=2)
+        if term and w.cursor:
+            more=button(body,'More results',lambda:(more.destroy(),fetch(w.cursor)));more.pack()
     def fetch(cursor=None):
         term=q.get().strip();args=dict(auth(),query=term,cursor=cursor)
         version=w.version
@@ -177,20 +202,20 @@ def browse():
             if not w.winfo_exists() or w.version!=version:return
             if isinstance(out,str):light(False);info.set(out);return
             light(True)
-            info.set(('Search results' if out['names'] else 'No matches') if term else 'Top 20 worldwide by current viewers')
-            for i,n in enumerate(out['names'],1):
-                v=tk.BooleanVar(value=n.casefold() in selected)
-                check(body,n if term else f'{i:02}    {n}',v,lambda a=n,b=v:toggle(a,b)).pack(fill='x',padx=12,pady=2)
-            if out['cursor']:
-                more=button(body,'More results',lambda:(more.destroy(),fetch(out['cursor'])));more.pack()
+            if term:
+                w.matches.update({n.casefold():n for n in out['names']})
+                w.cursor=out['cursor']
+            else:w.toplist=out['names']
+            render()
         job(lambda:twitch.scan(args,'/categories'),display)
-    w.version=0;w.timer=None
     def changed(*_):
-        w.version+=1;clear(body);cv.yview_moveto(0)
+        w.version+=1;w.matches.clear();w.cursor=None;cv.yview_moveto(0)
         if w.timer:w.after_cancel(w.timer)
-        w.timer=w.after(350,fetch)
+        if not q.get().strip() and w.toplist is not None:render();return
+        clear(body);info.set('Searching…');w.timer=w.after(300,fetch)
+    count.set(f'{len(selected)} / 20 selected')
     q.trace_add('write',changed);fetch()
-TITLES={'views':'Viewer distribution','zero':'Established zero-viewer rate','new':'New streamer competition','score':'Saturation rating'}
+TITLES={'views':'Viewer distribution','new':'Activity Influx','score':'Saturation rating'}
 def table(body,head,rows):
     grid=frame(body,PANEL,padx=10,pady=8);grid.pack(fill='x',pady=8)
     for i,row in enumerate([head]+rows):
@@ -200,7 +225,9 @@ def table(body,head,rows):
 def note(p,t):
     label(p,t,GREY,wraplength=615,justify='left').pack(anchor='w',pady=5)
 def detail(d,kind):
-    w=popup(TITLES[kind],{'views':'780x510','zero':'780x520','new':'780x590','score':'780x545'}[kind])
+    w=popup(TITLES[kind],{'views':'780x510','new':'780x590','score':'780x545'}[kind])
+    if kind=='new':
+        d=dict(d,rows=d['activity'],n=len(d['activity']),total=sum(r['v'] for r in d['activity']))
     title=frame(w,padx=18,pady=12);title.pack(fill='x')
     label(title,d['name'],WHITE,14,True,wraplength=650).pack(anchor='w')
     label(title,('Smaller Communities' if d['small'] else 'General')+f"   ·   {d['n']:,} channels   /   {d['total']:,} viewers",GREEN).pack(anchor='w')
@@ -223,50 +250,74 @@ def detail(d,kind):
             total=sum(r['v'] for r in rows if viewbin(r['v'])==i)
             tab.append((name,f'{c:,}',pct(c,n),f'{total:,}',pct(total,d['total'])))
         table(body,['Bracket','Channels','Channel share','Viewers','Audience share'],tab)
-    elif kind=='zero':
-        note(body,'Uptime in minutes. The coloured bar groups only zero-viewer channels. The rate below divides those channels by all channels in each uptime bracket.')
-        tab=[]
-        for i,b in enumerate(AGES):
-            group=[r for r in rows if agebin(r['age'])==i];z=sum(r['v']==0 for r in group)
-            tab.append((b,len(group),z,pct(z,len(group))))
-        table(body,['Uptime','Channels','Zero viewers','Zero rate'],tab)
-        note(body,f"Established (60+ min)   {d['ez']} of {len(d['est'])}   ·   {pct(d['ez'],len(d['est']))}")
     else:
-        new=d['new']
-        note(body,f'{len(new):,} channels live under 30 minutes. The card bar shows all uptime brackets. Language and broadcaster breakdowns below use only recent starts.')
-        if not new:return
+        new=d['recent']
+        note(body,f"All Languages  ·  {len(new):,} of {n:,} channels live under 30 minutes. The table covers these recent starts. The bar covers all eligible broadcast ages.")
         controls=frame(body);controls.pack(fill='x')
         content=frame(body);content.pack(fill='x')
+        active=None
+        buttons={}
+        pending_profiles=False
         def show(mode):
+            nonlocal active,pending_profiles
+            active=mode
+            for key,b in buttons.items():b.configure(bg=GREEN if key==mode else INPUT,fg=BG if key==mode else WHITE)
             clear(content);cv.yview_moveto(0)
-            if mode=='Status':
+            if not new:note(content,'No recent starts. Check your minimum live time.');return
+            if mode=='Affiliate Status':
                 ids=[r['uid'] for r in new if r['uid'] not in profiles]
                 if ids:
                     if not all(login):note(content,'Connect to Twitch first.');return
                     note(content,'Checking affiliate and partner status…')
+                    if pending_profiles:return
+                    pending_profiles=True
                     args=dict(auth(),ids=ids)
                     def complete(out):
+                        nonlocal pending_profiles
+                        pending_profiles=False
                         if not w.winfo_exists():return
-                        if isinstance(out,str):light(False);clear(content);note(content,out);return
+                        if isinstance(out,str):
+                            light(False)
+                            if active==mode:clear(content);note(content,out)
+                            return
                         profiles.update({uid:out.get(uid,'unknown') for uid in ids})
-                        if current.get()=='Status':show('Status')
+                        if active==mode:show(mode)
                     job(lambda:twitch.scan(args,'profiles'),complete);return
-            def bucket(r):
-                if mode=='Languages':return r['lang']
-                if mode=='Views':return BANDS[viewbin(r['v'])]
-                return profiles[r['uid']].title()
-            cnt=Counter(bucket(r) for r in new)
-            tab=[(k,c,pct(c,len(new)),sum(r['v'] for r in new if bucket(r)==k)) for k,c in cnt.most_common()]
-            table(content,[mode,'Channels','Share','Viewers'],tab)
-        current=tk.StringVar(value='Languages')
-        for m in ('Languages','Views','Status'):
-            left(button(controls,'Affiliate status' if m=='Status' else m,lambda x=m:(current.set(x),show(x))))
-        show('Languages')
+            counts=Counter();totals=Counter()
+            for r in new:
+                key=BANDS[viewbin(r['v'])] if mode=='Views' else language_name(r['lang']) if mode=='Language' else profiles[r['uid']].title()
+                counts[key]+=1;totals[key]+=r['v']
+            keys=BANDS if mode=='Views' else sorted(counts,key=lambda k:-counts[k])
+            records=[(k,counts[k],counts[k]/len(new),totals[k]) for k in keys]
+            grid=frame(content,PANEL,padx=5,pady=6);grid.pack(fill='x',pady=10)
+            headings=[mode,'Channels','Share','Viewers']
+            last=None;descending=False
+            def reorder(col=None):
+                nonlocal last,descending
+                if col is not None:
+                    descending=not descending if last==col else True
+                    last=col
+                    records.sort(key=lambda r:BANDS.index(r[0]) if col==0 and mode=='Views' else r[col],reverse=descending)
+                clear(grid)
+                for j,h in enumerate(headings):
+                    grid.columnconfigure(j,weight=1)
+                    initial=0 if mode=='Views' else 1
+                    arrow=(' ▼' if (descending if last!=None else initial==1) else ' ▲') if j==(last if last!=None else initial) else ''
+                    b=button(grid,h+arrow,lambda c=j:reorder(c));b.configure(fg=GREEN,padx=4)
+                    b.grid(row=0,column=j,sticky='ew',padx=2)
+                for i,(k,c,share,v) in enumerate(records,1):
+                    for j,value in enumerate([k,f'{c:,}',f'{share:.1%}',f'{v:,}']):
+                        label(grid,value,WHITE,10).grid(row=i,column=j,sticky='w' if not j else 'e',padx=8,pady=4)
+            reorder()
+        for mode in ('Views','Affiliate Status','Language'):
+            buttons[mode]=left(button(controls,mode,lambda key=mode:show(key)))
+        show('Views')
+
 class Chart:
     def __init__(self,parent,kind,owner):
         self.kind=kind
         self.parts=[]
-        group=frame(parent);group.pack(fill='x',pady=(6,0))
+        self.group=group=frame(parent);group.pack(fill='x',pady=(6,0))
         head=frame(group);head.pack(fill='x')
         title=left(label(head,TITLES[kind]+' ›',WHITE,9,True,cursor='hand2'),0)
         self.subtitle=label(head,'',GREEN,9);self.subtitle.pack(side='right')
@@ -283,9 +334,10 @@ class Chart:
         self.bar.bind('<Leave>',lambda e:self.hint.configure(text=self.summary))
     def update(self,d):
         parts,avg,marker=distribution(d,self.kind)
-        sub={'views':'Brackets','zero':pct(d['ez'],len(d['est']))+' 60m+','new':pct(len(d['new']),d['n'])+' <30m'}[self.kind]
+        sub='Brackets' if self.kind=='views' else pct(len(d['recent']),len(d['activity']))+' <30m'
         self.subtitle.configure(text=sub)
-        self.summary=f'Mean  {avg:,.1f}'+self.unit if avg is not None else 'No zero-viewer channels'
+        self.summary=f'Mean  {avg:,.1f}'+self.unit if avg is not None else 'No eligible channels'
+        if self.kind=='new':self.summary+='  ·  All Languages'
         self.hint.configure(text=self.summary)
         if parts==self.parts and marker==self.marker:return
         self.parts=parts;self.marker=marker;self.total=sum(c for _,c,_ in parts)
@@ -329,14 +381,14 @@ class CategoryCard:
         self.gini=left(label(gbox,'',GREY,19,True),0);left(label(gbox,'Gini coefficient',GREY,9))
         self.charts=[Chart(body,'views',self)]
         self.fields=[]
-        for field in ('Median viewers','Pareto ratio (80%)'):
+        for field in ('Median Viewers','Pareto Ratio (80%)'):
             row=frame(body);row.pack(fill='x')
-            label(row,field,GREY,9).pack(side='left')
+            label(row,field,WHITE,9,True).pack(side='left')
             value=label(row,'',WHITE,9,True);value.pack(side='right');self.fields.append(value)
         self.score=button(body,'',lambda:detail(self.current,'score'))
         self.score.configure(pady=4);self.score.pack(fill='x',pady=4)
-        self.charts.extend(Chart(body,k,self) for k in ('zero','new'))
-        self.stamp=label(body,'',GREY,8);self.stamp.pack(anchor='w',pady=(6,0))
+        self.activity=Chart(f,'new',self)
+        self.stamp=label(f,'',GREY,8);self.stamp.pack(anchor='w',pady=(6,0))
     def switch(self,small):
         if self.current['small']==small:return
         modes[self.name]=small
@@ -345,16 +397,18 @@ class CategoryCard:
     def refresh(self):
         small=modes.get(self.name,False)
         if small and self.small is None:
-            self.small=metrics(self.raw,minimum,excluded,english,True)
+            self.small=metrics(self.raw,minimum,excluded,selected_language,True)
         self.current=d=self.small if small else self.general
         for i,b in enumerate(self.buttons):
             active=bool(i)==small
             b.configure(bg=GREEN if active else INPUT,fg=BG if active else WHITE)
+        self.activity.update(d)
+        self.stamp.configure(text=dt.datetime.fromtimestamp(d['at'],AWST).strftime('%H:%M:%S AWST')+f"  ·  {d['raw']:,} scanned" if 'at' in d else '')
         if not d['rows']:
             self.body.pack_forget()
             self.stats.configure(text=d.get('error',f"{d['raw']:,} scanned. No channels match these filters."))
             return
-        if not self.body.winfo_manager():self.body.pack(fill='x')
+        if not self.body.winfo_manager():self.body.pack(fill='x',before=self.activity.group)
         n=d['n'];g=d['gini']
         self.stats.configure(text=f"{n:,} channels  ·  {d['total']:,} viewers")
         self.gini.configure(text='N/A' if g is None else f'{g:.3f}',fg=colour(g))
@@ -362,7 +416,6 @@ class CategoryCard:
         self.fields[1].configure(text=pct(d['pareto'],n) if d['pareto'] else 'N/A')
         self.score.configure(text=f"Saturation rating     {d['score']:.1f} / 100    ›",fg=colour(d['score']/100))
         for chart in self.charts:chart.update(d)
-        self.stamp.configure(text=dt.datetime.fromtimestamp(d['at'],AWST).strftime('%H:%M:%S AWST')+f"  ·  {d['raw']:,} scanned")
 
 pool={};pending=None
 def schedule(*_):
@@ -370,10 +423,10 @@ def schedule(*_):
     if pending:root.after_cancel(pending)
     pending=root.after(220,draw)
 def draw(*_):
-    global visible,cols,minimum,excluded,english,pending
+    global visible,cols,minimum,excluded,selected_language,pending
     if pending:root.after_cancel(pending);pending=None
-    minimum=int(minutes.get() or 0);excluded=int(top.get() or 0);english=language.get()=='English only'
-    filters=(minimum,excluded,english)
+    minimum=int(minutes.get() or 0);excluded=int(top.get() or 0);selected_language=language.get()
+    filters=(minimum,excluded,selected_language)
     live={d['name'] for d in data}
     for key in set(pool)-live:pool.pop(key).frame.destroy()
     ordered=[]
@@ -409,7 +462,7 @@ def run():
     if not 1<=len(p['names'])<=20:status.set('Choose 1–20 categories.');return
     if p in history:history.remove(p)
     history.insert(0,p);del history[10:];persist()
-    args=dict(auth(),names=p['names'],english=p['language']==LANG[0])
+    args=dict(auth(),names=p['names'])
     for b in busy:b.configure(state='disabled')
     status.set('Connecting to Twitch…')
     def done(out):
@@ -417,9 +470,13 @@ def run():
         for b in busy:b.configure(state='normal')
         if isinstance(out,str):light(False);status.set(out);return
         data=out;source='Snapshot';profiles.clear();light(any('rows' in d for d in out))
-        status.set('Some categories failed. See their cards.' if any('error' in d for d in out) else 'Scan complete.')
+        status.set(f"{len(p['names'])}/{len(p['names'])}  100%  "+('Some categories failed. See their cards.' if any('error' in d for d in out) else 'Scan complete.'))
         draw()
-    job(lambda:twitch.scan(args,progress=lambda name:events.put((status.set,'Scanning '+name+'…'))),done)
+    def progress(index,total,name,fraction):
+        percent=int(100*(index-1+fraction)/total)
+        mark='~' if 0<fraction<1 else ''
+        events.put((status.set,f'{index}/{total} Scanning {name}  {mark}{percent}%'))
+    job(lambda:twitch.scan(args,progress=progress),done)
 def save_csv():
     if pending:draw()
     path=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV','*.csv')],initialfile='TwitchCompare.csv')
@@ -433,26 +490,114 @@ def save_csv():
                     w.writerow(["'"+x if isinstance(x,str) and x.startswith(('=','+','-','@',' ','\t','\r','\n')) else x for x in fields])
         status.set('CSV saved for the displayed selections.')
     except OSError:messagebox.showerror('Export','Cannot write CSV. Check the destination.')
+def window_state():
+    if root.state()=='normal':root.last_position=root.geometry()
+    return dict(position=getattr(root,'last_position',''),maximized=root.state()=='zoomed')
+def restore_window(state):
+    geo=state.get('position','')
+    match=re.fullmatch(r'(\d+)x(\d+)([+-]\d+)([+-]\d+)',geo)
+    if match:
+        width,height,x,y=map(int,match.groups())
+        sw,sh=root.winfo_screenwidth(),root.winfo_screenheight()
+        valid=0<=x<sw-100 and 0<=y<sh-80
+        if store.os.name=='nt':
+            import ctypes
+            rect=ctypes.wintypes.RECT(x,y,x+100,y+50)
+            valid=bool(ctypes.windll.user32.MonitorFromRect(ctypes.byref(rect),0))
+        if valid:root.geometry(geo)
+        else:root.geometry(f'{min(width,sw-40)}x{min(height,sh-80)}+10+10')
+    root.last_position=root.geometry() if not match else geo
+    def track(event):
+        if event.widget==root and root.state()=='normal':root.last_position=root.geometry()
+    root.bind('<Configure>',track,add='+')
+    if state.get('maximized') and store.os.name=='nt':root.state('zoomed')
+
+TOPICS=[
+('Reading a scan','Each scan collects public live broadcasts across all languages. Channels are counted once per category. Twitch can miss streams as pages change. Scan times use Perth time (AWST). The scanned count is before filters. Viewer counts are concurrent viewers. They cannot identify organic visits.'),
+('Browse & search','Browse pins selected titles alphabetically above the most watched unselected categories, up to 20 rows. Search for consecutive words in title order. The last word can be a prefix. Clear the search to return to the pinned list. Deselect all resets the draft. OK applies changes and Close discards them.'),
+('Scan progress','Each category has equal weight. Overall progress = 100 × (finished categories + estimated current fraction) ÷ requested categories. Twitch supplies no total page count. A tilde (~) marks estimates during a category. Completion includes categories that returned errors.'),
+('Languages & exclusions','The main language selector filters the current snapshot without rescanning. Sub excludes broadcasts younger than the minutes entered. Top excludes floor(eligible channels × percent ÷ 100) highest-viewed streams. Ties use a stable stream-ID hash. Zero disables either exclusion. Activity Influx always starts with all languages.'),
+('General & Smaller Communities','General includes every eligible channel. Smaller Communities selects the lowest-viewed 30% by channel count, rounded up. Sorting always uses General. Each card switches independently. All-language Activity Influx applies the same exclusions and community selection to its own pool.'),
+('Channels & viewers','Channels = number of eligible broadcasts. Viewers = sum of their current viewer counts. A channel with zero viewers still counts. All zeroes produce no meaningful Gini or Pareto ratio.'),
+('Gini coefficient','Measures audience inequality. Sort viewer counts from largest to smallest. For each rank i starting at 1, multiply its viewers by N + 1 − 2i. Add the products and divide by (N − 1) × total viewers. N is the channel count. Equal positive counts score 0. One channel holding all viewers scores 1. Fewer than two channels or zero total viewers gives N/A.'),
+('Viewer distribution','Each segment shows the share of channels with 0, 1–2, 3–5, 6–10 or 11+ viewers. Hover for counts. Click the bar to compare channel share (bracket channels ÷ all channels) and audience share (bracket viewers ÷ all viewers).'),
+('Means & arrows','Mean viewers = total viewers ÷ channels. Mean uptime = sum of minutes live ÷ channels in Activity Influx. The arrow marks the bracket containing the mean, or the boundary if that bracket is empty. Segment widths represent channel shares.'),
+('Median Viewers','Sort all viewer counts, including zeroes. The middle count is the median. For even samples, average the two middle counts. For 0, 1, 3 and 40 viewers the median is 2.'),
+('Pareto Ratio','Add viewer counts from highest to lowest until the sum reaches 80% of the audience. Divide the number of channels needed by the total channel count. If 2 of 10 channels hold 80%, the ratio is 20%. Higher values indicate a broader audience distribution.'),
+('Saturation rating','The score is 100 × the weighted mean of four rates. Weights are 40% for zero viewers, 20% for 1–2 viewers, 25% for zero viewers among broadcasts live at least 60 minutes and 15% for starts within 30 minutes. Missing denominators drop out and weights rescale. Each input uses the card language. Click the score for exact contributions. Higher means more saturation under these assumptions, not a probability of discovery.'),
+('Activity Influx','All languages are included regardless of the main language. The bar groups broadcast ages in minutes using cutoffs of 15, 30, 60, 120 and 240. The percentage = channels under 30 minutes ÷ all eligible channels. The popup covers only those recent starts. Broadcast age can include time in other games. Sub of 30 or more excludes all recent starts.'),
+('Views, status & language','Views groups recent starts by concurrent viewers. Channels is the group count. Share = group channels ÷ recent channels. Viewers is their combined audience. Click a heading for descending order, then again for ascending. Affiliate Status requests Twitch account classifications on demand. Language uses the broadcaster language. Unrecognised codes remain visible.'),
+('Zero-viewer sorting','Lowest zero-viewer share sorts by channels currently at zero ÷ eligible channels in General. This snapshot cannot tell how long a stream has had zero viewers.'),
+('Export & preferences','CSV exports the active card views using the selected language, with UTC timestamps. Activity Influx is a separate all-language calculation. Recent searches restores up to 10 configurations. Window position, size and settings are saved on exit. Remembered credentials are encrypted for your Windows account.')]
+def help_window():
+    w=popup('Twitch Compare • Help','980x690')
+    topbar=frame(w,padx=16,pady=14);topbar.pack(fill='x')
+    left(label(topbar,'Metric guide',GREEN,15,True))
+    query=tk.StringVar()
+    button(topbar,'Close',w.destroy).pack(side='right')
+    button(topbar,'Clear',lambda:query.set('')).pack(side='right',padx=6)
+    left(label(topbar,'Search',GREY))
+    field=tk.Entry(topbar,textvariable=query,bg=INPUT,fg=WHITE,insertbackground=WHITE,relief='flat')
+    field.pack(fill='x',expand=True,padx=6,ipady=7)
+    side=frame(w,PANEL,padx=10,pady=8);side.pack(side='right',fill='y',padx=(8,14),pady=(0,14))
+    label(side,'INDEX',GREEN,10,True).pack(anchor='w')
+    index=tk.Listbox(side,bg=PANEL,fg=WHITE,width=30,relief='flat',highlightthickness=0,selectbackground=GREEN,selectforeground=BG,activestyle='none',exportselection=False)
+    index.pack(fill='both',expand=True)
+    area=frame(w);area.pack(fill='both',expand=True,padx=(14,0),pady=(0,14))
+    body,cv=scroll(area)
+    expanded={0};hits=[];sections={}
+    def toggle(i,force=False):
+        btn,txt=sections[i]
+        if txt.winfo_manager() and not force:
+            txt.pack_forget();btn.configure(text='+   '+TOPICS[i][0]);expanded.discard(i)
+        else:
+            txt.pack(fill='x',padx=12,pady=(6,12));btn.configure(text='-   '+TOPICS[i][0]);expanded.add(i)
+    def render(*args):
+        words=query.get().casefold().split()
+        clear(body);index.delete(0,'end');hits.clear();sections.clear()
+        for i,(title,text) in enumerate(TOPICS):
+            if not all(word in (title+' '+text).casefold() for word in words):continue
+            hits.append(i);index.insert('end',title)
+            box=frame(body,PANEL);box.pack(fill='x',pady=3)
+            btn=button(box,'+   '+title,lambda j=i:toggle(j));btn.configure(anchor='w',fg=GREEN);btn.pack(fill='x')
+            txt=label(box,text,WHITE,10,wraplength=490,justify='left',anchor='w')
+            box.bind('<Configure>',lambda e,t=txt:t.configure(wraplength=max(100,e.width-28)))
+            sections[i]=(btn,txt)
+            if words:
+                txt.pack(fill='x',padx=12,pady=(6,12));btn.configure(text='-   '+title)
+            elif i in expanded:toggle(i,True)
+        if not hits:label(body,'No matches. Try another keyword.',GREY).pack(pady=20)
+        cv.yview_moveto(0)
+    def jump(e):
+        if not index.curselection():return
+        i=hits[index.curselection()[0]];toggle(i,True);w.update_idletasks()
+        cv.yview_moveto(sections[i][0].master.winfo_y()/max(body.winfo_height(),1))
+    index.bind('<<ListboxSelect>>',jump)
+    query.trace_add('write',render);render();w.after(100,field.focus_set)
+
 def close():persist();root.after_cancel(root.timer);root.destroy()
 
 if __name__=='__main__':
-    root=tk.Tk();root.title('Twitch Compare  •  Desktop 4.1');root.configure(bg=BG,padx=16,pady=12)
+    root=tk.Tk();root.title('Twitch Compare  •  Desktop 4.2');root.configure(bg=BG,padx=16,pady=12)
     root.geometry(f'{min(1240,root.winfo_screenwidth()-60)}x{min(980,root.winfo_screenheight()-90)}')
-    root.minsize(920,600);root.option_add('*Font',('Segoe UI',10))
+    root.minsize(min(1040,root.winfo_screenwidth()-36),600);root.option_add('*Font',('Segoe UI',10))
     events=queue.Queue();data=[];visible=[];source='Results';cols=0
     status=tk.StringVar(value='Ready.');caption=tk.StringVar()
     try:login=store.load_login()
     except Exception:login=('','');status.set('Could not unlock saved credentials. Enter them again in Connection.')
     try:prefs=json.loads(store.settings.read_text(encoding='utf8'))
     except (OSError,ValueError):prefs={}
+    restore_window(prefs.get('window',{}))
     history=prefs.get('history',[])
     for item in history:
+        item['language']=saved_language(item.get('language'))
         if item.get('sort') not in SORT:item['sort']=SORT[0]
     heading=frame(root);heading.pack(fill='x',pady=(0,10))
     left(label(heading,'Twitch Compare',GREEN,18,True))
+    export=button(heading,'Export CSV',save_csv);export.pack(side='right',padx=(8,0))
     connect=button(heading,'Connection',connection);connect.pack(side='right')
     button(heading,'Recent searches',recent).pack(side='right')
-    panel=frame(root,PANEL,padx=10,pady=12);panel.pack(fill='x')
+    panel=frame(root,PANEL,padx=6,pady=6);panel.pack(fill='x')
     browse_btn=left(button(panel,'＋ Browse',browse))
     scan_btn=button(panel,'Scan Twitch',run,True);scan_btn.pack(side='right',padx=6)
     busy=[scan_btn,browse_btn,connect]
@@ -465,21 +610,22 @@ if __name__=='__main__':
         valid=root.register(lambda s,m=limit:not s or (s.isascii() and s.isdigit() and len(s)<=7 and int(s)<=m))
         left(tk.Entry(group,width=6,textvariable=var,validate='key',validatecommand=(valid,'%P')),2)
         left(label(group,unit,GREY),1)
-    lang=frame(panel);lang.pack(side='right',padx=8)
+    lang=frame(panel);lang.pack(side='right',padx=5) 
     label(lang,'Language',GREY).pack(anchor='w')
-    language=ttk.Combobox(lang,state='readonly',values=LANG,width=15);language.pack()
-    box=frame(panel);box.pack(fill='x',expand=True,padx=10)
-    label(box,'Categories · one per line, up to 20',GREY).pack(anchor='w')
-    names=tk.Text(box,height=3,width=16,wrap='none',bg=INPUT,fg=WHITE,insertbackground=WHITE,relief='flat',padx=6,pady=4,undo=True)
+    language=ttk.Combobox(lang,state='readonly',values=LANG,width=24,height=18);language.pack()
+    sortbox=frame(panel);sortbox.pack(side='right',padx=5)
+    label(sortbox,'Sort by (General)',GREY).pack(anchor='w')
+    order=ttk.Combobox(sortbox,state='readonly',values=SORT,width=24);order.pack();order.bind('<<ComboboxSelected>>',draw)
+    box=frame(panel);box.pack(side='left',fill='x',expand=True,padx=5)
+    label(box,'Categories (max 20)',GREY).pack(anchor='w')
+    names=tk.Text(box,height=2,width=18,wrap='none',bg=INPUT,fg=WHITE,insertbackground=WHITE,relief='flat',padx=6,pady=4,undo=True)
     scrollbar=ttk.Scrollbar(box,command=names.yview);scrollbar.pack(side='right',fill='y')
     names.configure(yscrollcommand=scrollbar.set);names.pack(fill='x')
-    tools=frame(root);tools.pack(fill='x',pady=10)
-    left(label(tools,'',WHITE,11,True,textvariable=caption))
-    export=button(tools,'Export CSV',save_csv);export.pack(side='right')
-    order=ttk.Combobox(tools,state='readonly',values=SORT,width=29);order.pack(side='right',padx=10);order.bind('<<ComboboxSelected>>',draw)
-    label(tools,'Sort by (General)',GREY).pack(side='right')
     language.bind('<<ComboboxSelected>>',draw)
-    label(root,'',GREY,textvariable=status,anchor='w').pack(side='bottom',fill='x')
+    footer=frame(root);footer.pack(side='bottom',fill='x')
+    button(footer,'?',help_window).pack(side='right')
+    label(footer,'',GREY,textvariable=status,anchor='w').pack(side='left',fill='x',expand=True)
+    root.bind('<F1>',lambda e:help_window() if not root.grab_current() else None)
     cards,canvas=scroll(root)
     empty=label(cards,'Choose categories and scan Twitch.',GREY,12)
     canvas.bind('<Configure>',lambda e:draw() if cols!=max(1,min(4,e.width//340)) else None,add='+')

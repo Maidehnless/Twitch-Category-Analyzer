@@ -9,17 +9,30 @@ AGES=['0–14','15–29','30–59','60–119','120–239','240+']
 COLORS=['#ff997f','#ffcf79','#aa99ff','#79afff','#69dfc1']
 HEAT=['#69dfae','#a6df86','#e0d976','#ffb66e','#f7886a','#f85f72']
 SORT=['Lowest saturation','Lowest Gini','Highest median','Highest Pareto ratio','Lowest zero-viewer share']
-LANG=['All languages','English only']
+NAMES=dict(zip("id ca da de es fr it hu nl no pl pt ro sk fi sv tl vi tr cs el bg ru uk ar ms hi th zh ja ko asl".split(),
+    "Bahasa Indonesia|Català|Dansk|Deutsch|Español|Français|Italiano|Magyar|Nederlands|Norsk|Polski|Português|Română|Slovenčina|Suomi|Svenska|Tagalog|Tiếng Việt|Türkçe|Čeština|Ελληνικά|Български|Русский|Українська|العربية|بهاس ملايو|मानक हिन्दी|ภาษาไทย|中文|日本語|한국어|American Sign Language".split('|')))
+NAMES={'en':'English',**NAMES}
+LANG=['All Languages',*NAMES.values()]
+def language_name(code):
+    code=code.lower().replace('_','-').split('-')[0]
+    return NAMES.get({'ase':'asl','fil':'tl','nb':'no','nn':'no','in':'id'}.get(code,code),code)
+def saved_language(value):
+    return value if value in LANG else 'English' if value=='English only' else LANG[0]
 def pct(x,n):return f'{x/n:.1%}' if n else 'N/A'
 def agebin(x):return sum(x>=b for b in (15,30,60,120,240))
 def viewbin(x):return sum(x>=b for b in (1,3,6,11))
-def metrics(d,minutes,top,english,small):
-    rows=[r for r in d.get('rows',[]) if r['age']>=minutes and (not english or r['lang']=='en')]
+def cohort(d,minutes,top,language,small):
+    rows=[r for r in d.get('rows',[]) if r['age']>=minutes and (not language or language==LANG[0] or language_name(r['lang'])==language)]
     rows.sort(key=lambda r:(-r['v'],hashlib.sha256(r['stream'].encode()).digest()))
     removed=len(rows)*top//100
     rows=rows[removed:]
     if small:rows=rows[-((3*len(rows)+9)//10):]
-    result=dict(d,rows=rows,small=small,keys=[float('inf')]*len(SORT),raw=len(d.get('rows',[])),removed=removed)
+    return rows,removed
+
+def metrics(d,minutes,top,language,small):
+    rows,removed=cohort(d,minutes,top,language,small)
+    activity=cohort(d,minutes,top,None,small)[0] if language and language!=LANG[0] else rows
+    result=dict(d,rows=rows,activity=activity,recent=[r for r in activity if r['age']<30],small=small,keys=[float('inf')]*len(SORT),raw=len(d.get('rows',[])),removed=removed)
     if not rows:return result
     v=[r['v'] for r in rows];n=len(rows);total=sum(v)
     gini=sum((n-1-2*i)*x for i,x in enumerate(v))/((n-1)*total) if total and n>1 else None
@@ -38,9 +51,9 @@ def metrics(d,minutes,top,english,small):
     return result
 
 def distribution(d,kind):
-    rows=d['zeros'] if kind=='zero' else d['rows']
+    rows=d['activity'] if kind=='new' else d['rows']
     viewers=kind=='views'
-    names,colors,field,idx=(BANDS,COLORS,'v',viewbin) if viewers else (AGES,HEAT if kind=='zero' else HEAT[::-1],'age',agebin)
+    names,colors,field,idx=(BANDS,COLORS,'v',viewbin) if viewers else (AGES,HEAT[::-1],'age',agebin)
     vals=[r[field] for r in rows];counts=Counter(map(idx,vals))
     avg=mean(vals) if vals else None
     return [(k,counts[i],colors[i]) for i,k in enumerate(names)],avg,idx(avg) if vals else None

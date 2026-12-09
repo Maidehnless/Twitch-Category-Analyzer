@@ -55,8 +55,11 @@ def scan(p, route="scan", progress=None):
         return dict(names=list(items.values())[:50 if query else 20],cursor=cursor if query else None)
     results=[]
     ids=set()
-    for name in p["names"][:20]:
-        if progress: progress(name)
+    targets=p['names'][:20]
+    for index,name in enumerate(targets,1):
+        def report(fraction):
+            if progress:progress(index,len(targets),name,fraction)
+        report(0)
         try:
             games=get('games',**({'id':name} if name.isdecimal() else {'name':name}))['data']
             if not games:
@@ -68,6 +71,7 @@ def scan(p, route="scan", progress=None):
 
             rows={}
             seen=set()
+            report(0.5)
             while True:
                 page=get('streams',**params)
                 for s in page['data']:
@@ -78,6 +82,7 @@ def scan(p, route="scan", progress=None):
                 if not cursor: break
                 if cursor in seen: raise ValueError('Repeated page. Incomplete scan discarded.')
                 seen.add(cursor)
+                report(1-0.5/(1+len(seen)))
                 params['after']=cursor
                 time.sleep(.10)
             at=time.time()
@@ -86,5 +91,6 @@ def scan(p, route="scan", progress=None):
             results.append(dict(name=game['name'],rows=list(rows.values()),at=at))
         except ValueError as e: results.append(dict(name=name,error=str(e)))
         except Exception: results.append(dict(name=name,error='Connection or response error. Retry this category.'))
+        finally:report(1)
     return results
 
